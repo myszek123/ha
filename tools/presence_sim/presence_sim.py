@@ -259,30 +259,36 @@ def omada_get(host: str, omada_id: str, token: str, path: str) -> Any:
     return data
 
 
+def _omada_fetch_all(
+    host: str, omada_id: str, token: str, base_path: str, max_pages: int = 20
+) -> list[dict]:
+    rows: list[dict] = []
+    page = 1
+    while page <= max_pages:
+        sep = "&" if "?" in base_path else "?"
+        res = (
+            omada_get(
+                host, omada_id, token, f"{base_path}{sep}pageSize=100&page={page}"
+            ).get("result")
+            or {}
+        )
+        data = res.get("data") or []
+        rows.extend(data)
+        total = res.get("totalRows")
+        if not data or (isinstance(total, int) and len(rows) >= total) or len(data) < 100:
+            break
+        page += 1
+    return rows
+
+
 def fetch_omada_clients() -> tuple[list[dict], list[dict]]:
     host, omada_id, token = omada_token()
     site = os.environ.get("OMADA_SITE_ID", SITE_ID_DEFAULT)
-    live = (
-        omada_get(
-            host,
-            omada_id,
-            token,
-            f"/openapi/v1/{omada_id}/sites/{site}/clients?pageSize=100&page=1",
-        )
-        .get("result", {})
-        .get("data")
-        or []
+    live = _omada_fetch_all(
+        host, omada_id, token, f"/openapi/v1/{omada_id}/sites/{site}/clients"
     )
-    insight = (
-        omada_get(
-            host,
-            omada_id,
-            token,
-            f"/openapi/v1/{omada_id}/sites/{site}/insight/clients?pageSize=100&page=1",
-        )
-        .get("result", {})
-        .get("data")
-        or []
+    insight = _omada_fetch_all(
+        host, omada_id, token, f"/openapi/v1/{omada_id}/sites/{site}/insight/clients"
     )
     return live, insight
 
@@ -326,15 +332,59 @@ class PhoneStatus:
     found: bool = True
 
 
+def _phone_seen_path() -> Path:
+    return state_dir() / "phone_seen.json"
+
+
+def load_phone_seen() -> dict[str, dict[str, Any]]:
+    path = _phone_seen_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_phone_seen(cache: dict[str, dict[str, Any]]) -> None:
+    path = _phone_seen_path()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cache, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _parse_iso_utc(val: Any) -> datetime | None:
+    if not val or not isinstance(val, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def resolve_required_phones(
     live: list[dict], insight: list[dict]
 ) -> list[PhoneStatus]:
-    """Resolve S23 + Z8 Flip only from Omada live + insight client lists."""
+    """
+    Resolve S23 + Z8 Flip from Omada live + insight lists, with local
+    last_seen persistence in STATE_DIR/phone_seen.json so Omada's daily
+    clean-known-client-job pruning offline wireless clients does not
+    permanently block vacancy detection.
+    """
     live_by_mac = {(c.get("mac") or "").upper(): c for c in live}
+    cache = load_phone_seen()
+    cache_dirty = False
+    now = now_utc()
     out: list[PhoneStatus] = []
 
     for req in REQUIRED_PHONES:
+        pid = req["id"]
         patterns = list(req["patterns"])
+        cached = cache.get(pid) if isinstance(cache.get(pid), dict) else None
+        cached_ls = _parse_iso_utc(cached.get("last_seen")) if cached else None
+
         best: dict | None = None
         online = False
         # Prefer live match
@@ -345,26 +395,47 @@ def resolve_required_phones(
                 online = True
                 break
         if best is None:
+            # Pick the insight match with the most recent lastSeen (handles randomized MACs)
+            best_ls: datetime | None = None
             for c in insight:
                 name = c.get("name") or c.get("hostName") or ""
                 if name_matches_patterns(name, patterns):
-                    best = c
-                    break
+                    c_ls = parse_last_seen_ms(c.get("lastSeen"))
+                    if best is None or (c_ls is not None and (best_ls is None or c_ls > best_ls)):
+                        best = c
+                        best_ls = c_ls
 
         if best is None:
-            out.append(
-                PhoneStatus(
-                    phone_id=req["id"],
-                    person=req["person"],
-                    label=req["label"],
-                    name="",
-                    mac="",
-                    online=False,
-                    last_seen=None,
-                    found=False,
-                    age_hours=None,
+            if cached_ls is not None:
+                age = (now - cached_ls).total_seconds() / 3600.0
+                out.append(
+                    PhoneStatus(
+                        phone_id=pid,
+                        person=req["person"],
+                        label=req["label"],
+                        name=str((cached or {}).get("name") or req["label"]),
+                        mac=str((cached or {}).get("mac") or ""),
+                        online=False,
+                        last_seen=cached_ls,
+                        ap="",
+                        age_hours=age,
+                        found=True,
+                    )
                 )
-            )
+            else:
+                out.append(
+                    PhoneStatus(
+                        phone_id=pid,
+                        person=req["person"],
+                        label=req["label"],
+                        name="",
+                        mac="",
+                        online=False,
+                        last_seen=None,
+                        found=False,
+                        age_hours=None,
+                    )
+                )
             continue
 
         mac = (best.get("mac") or "").upper()
@@ -372,17 +443,30 @@ def resolve_required_phones(
             online = True
             live_c = live_by_mac.get(mac, best)
             ap = live_c.get("apName") or ""
-            ls = now_utc()
+            ls: datetime | None = now
             name = live_c.get("name") or best.get("name") or req["label"]
         else:
             ap = best.get("apName") or ""
-            ls = parse_last_seen_ms(best.get("lastSeen"))
+            omada_ls = parse_last_seen_ms(best.get("lastSeen"))
+            if omada_ls is not None and cached_ls is not None:
+                ls = max(omada_ls, cached_ls)
+            else:
+                ls = omada_ls or cached_ls
             name = best.get("name") or best.get("hostName") or req["label"]
 
-        age = (now_utc() - ls).total_seconds() / 3600.0 if ls else None
+        if ls is not None and (cached_ls is None or ls > cached_ls or (cached or {}).get("mac") != mac):
+            cache[pid] = {
+                "name": name,
+                "mac": mac,
+                "last_seen": ls.isoformat(),
+                "updated_at": now.isoformat(),
+            }
+            cache_dirty = True
+
+        age = (now - ls).total_seconds() / 3600.0 if ls else None
         out.append(
             PhoneStatus(
-                phone_id=req["id"],
+                phone_id=pid,
                 person=req["person"],
                 label=req["label"],
                 name=name,
@@ -394,6 +478,9 @@ def resolve_required_phones(
                 found=True,
             )
         )
+
+    if cache_dirty:
+        save_phone_seen(cache)
     return out
 
 
