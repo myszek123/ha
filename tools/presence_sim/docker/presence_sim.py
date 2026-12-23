@@ -54,13 +54,14 @@ WARSAW = ZoneInfo("Europe/Warsaw")
 OMADA_ID_DEFAULT = "f73430f00af50891401c5757461f73f8"
 SITE_ID_DEFAULT = "69bfd1dba7c1f205eb79303c"
 
-# Switches used for presence simulation (kitchen + salon / living room)
+# Switches used for presence simulation (kitchen + salon / living room + Christmas tree)
 LIGHTS = [
     "switch.kitchenlight_l1",
     "switch.kitchenlight_l2",
     "switch.lightlivingroom_l1",
     "switch.lightlivingroom_l2",
     "switch.livinroomstandinglamp",
+    "switch.0xa4c138f3110662b3",  # Nous2-floater (Christmas tree)
 ]
 
 # Only personal phones (exact Omada client names / tight substrings)

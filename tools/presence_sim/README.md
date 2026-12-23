@@ -46,6 +46,7 @@ Use cases:
 - `switch.kitchenlight_l1` / `_l2`
 - `switch.lightlivingroom_l1` / `_l2`
 - `switch.livinroomstandinglamp`
+- `switch.0xa4c138f3110662b3` (`Nous2-floater` — Christmas tree)
 
 ## Deploy (CT 119)
 
